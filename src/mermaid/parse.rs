@@ -308,7 +308,7 @@ fn parse_node_term(chars: &[char], pos: &mut usize) -> anyhow::Result<Node> {
     match chars[*pos] {
         '[' => {
             *pos += 1;
-            let raw = collect_until(chars, pos, ']');
+            let raw = collect_label(chars, pos, ']');
             Ok(Node {
                 id,
                 label: clean_label(&raw),
@@ -323,7 +323,7 @@ fn parse_node_term(chars: &[char], pos: &mut usize) -> anyhow::Result<Node> {
             if *pos < chars.len() && chars[*pos] == '(' {
                 // Circle: ((label))
                 *pos += 1;
-                let raw = collect_until(chars, pos, ')');
+                let raw = collect_label(chars, pos, ')');
                 // consume second ')'
                 if *pos < chars.len() && chars[*pos] == ')' {
                     *pos += 1;
@@ -337,7 +337,7 @@ fn parse_node_term(chars: &[char], pos: &mut usize) -> anyhow::Result<Node> {
                 })
             } else {
                 // Rounded: (label)
-                let raw = collect_until(chars, pos, ')');
+                let raw = collect_label(chars, pos, ')');
                 Ok(Node {
                     id,
                     label: clean_label(&raw),
@@ -349,7 +349,7 @@ fn parse_node_term(chars: &[char], pos: &mut usize) -> anyhow::Result<Node> {
         }
         '{' => {
             *pos += 1;
-            let raw = collect_until(chars, pos, '}');
+            let raw = collect_label(chars, pos, '}');
             Ok(Node {
                 id,
                 label: clean_label(&raw),
@@ -453,7 +453,7 @@ fn parse_edge(chars: &[char], pos: &mut usize) -> anyhow::Result<(EdgeStyle, Opt
     skip_whitespace(chars, pos);
     let label = if *pos < chars.len() && chars[*pos] == '|' {
         *pos += 1;
-        let raw = collect_until(chars, pos, '|');
+        let raw = collect_label(chars, pos, '|');
         let cleaned = raw
             .trim()
             .strip_prefix('"')
@@ -565,6 +565,23 @@ fn collect_until(chars: &[char], pos: &mut usize, end: char) -> String {
     text
 }
 
+/// Like `collect_until`, but a label that opens with `"` runs to its closing
+/// quote first, so `A["a]b"]` and `-->|"a|b"|` keep the delimiter as text.
+fn collect_label(chars: &[char], pos: &mut usize, end: char) -> String {
+    let start = *pos;
+    let mut i = start;
+    skip_whitespace(chars, &mut i);
+    if chars.get(i) == Some(&'"')
+        && let Some(close) = chars[i + 1..].iter().position(|&c| c == '"')
+    {
+        *pos = i + 1 + close + 1;
+        let mut raw: String = chars[start..*pos].iter().collect();
+        raw.push_str(&collect_until(chars, pos, end));
+        return raw;
+    }
+    collect_until(chars, pos, end)
+}
+
 fn skip_whitespace(chars: &[char], pos: &mut usize) {
     while *pos < chars.len() && chars[*pos].is_whitespace() {
         *pos += 1;
@@ -579,6 +596,8 @@ fn skip_whitespace(chars: &[char], pos: &mut usize) {
 mod tests {
     use super::*;
     use crate::mermaid::{Direction, EdgeStyle, NodeShape};
+    use crate::strategies;
+    use proptest::prelude::*;
 
     fn flowchart(s: &str) -> FlowChart {
         parse_flowchart(s).unwrap()
@@ -968,5 +987,94 @@ mod tests {
                 (Some("failed"), &EdgeStyle::Dotted),
             ]
         );
+    }
+
+    /// Quoted labels may contain the character that closes their shape or
+    /// edge label; the rest of the line must still parse.
+    #[test]
+    fn test_parse_quoted_labels_with_delimiters() {
+        let chart = flowchart(
+            "graph LR\n    A[\"a]b\"] -->|\"x|y\"| B(\"c)d\")\n    B --> C{\"e}f\"} --> D((\"g)h\"))\n",
+        );
+        let nodes: Vec<(&str, &str, &NodeShape)> = chart
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n.label.as_str(), &n.shape))
+            .collect();
+        assert_eq!(
+            nodes,
+            vec![
+                ("A", "a]b", &NodeShape::Rect),
+                ("B", "c)d", &NodeShape::Rounded),
+                ("C", "e}f", &NodeShape::Diamond),
+                ("D", "g)h", &NodeShape::Circle),
+            ]
+        );
+        let edges: Vec<(&str, &str, Option<&str>)> = chart
+            .edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str(), e.label.as_deref()))
+            .collect();
+        assert_eq!(
+            edges,
+            vec![("A", "B", Some("x|y")), ("B", "C", None), ("C", "D", None)]
+        );
+    }
+
+    /// An unterminated quote keeps the old behavior: the label ends at the
+    /// closing bracket.
+    #[test]
+    fn test_parse_unterminated_quote_ends_at_bracket() {
+        let chart = flowchart("graph LR\n    A[\"a] --> B\n");
+        assert_eq!(chart.nodes[0].label, "\"a");
+        assert_eq!(chart.edges.len(), 1);
+    }
+
+    proptest! {
+        #![proptest_config(strategies::model_config(128))]
+        /// Every generated diagram parses to exactly what it declares, and
+        /// renders without panicking at any width.
+        #[test]
+        fn property_generated_flowchart_round_trips(
+            input in strategies::flowchart(),
+            width in 20usize..=300,
+        ) {
+            let chart = parse_flowchart(&input.source).unwrap();
+            let nodes: Vec<(String, String, NodeShape)> = chart
+                .nodes
+                .iter()
+                .map(|n| (n.id.clone(), n.label.clone(), n.shape.clone()))
+                .collect();
+            prop_assert_eq!(nodes, input.nodes);
+            let edges: Vec<(String, String, Option<String>)> = chart
+                .edges
+                .iter()
+                .map(|e| (e.from.clone(), e.to.clone(), e.label.clone()))
+                .collect();
+            prop_assert_eq!(edges, input.edges);
+            let subgraph = chart.subgraphs.first().map(|s| s.node_ids.clone());
+            prop_assert_eq!(subgraph, input.subgraph);
+            let styled_nodes: Vec<String> = chart
+                .nodes
+                .iter()
+                .filter(|n| n.node_style.is_some())
+                .map(|n| n.id.clone())
+                .collect();
+            prop_assert_eq!(styled_nodes, input.styled_nodes);
+            let styled_edges: Vec<usize> = chart
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.edge_style.is_some())
+                .map(|(i, _)| i)
+                .collect();
+            prop_assert_eq!(styled_edges, input.styled_edges);
+            crate::mermaid::render_mermaid(
+                &input.source,
+                crate::theme::Theme::default_theme(),
+                width,
+            )
+            .unwrap();
+        }
     }
 }
