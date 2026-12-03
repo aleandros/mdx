@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Flowchart quoted labels may contain the character that closes their shape
+  or edge label: `A["a]b"]`, `B("c)d")`, `C{"e}f"}`, `D(("g)h"))` and
+  `-->|"x|y"|`. The label used to stop at that character and the rest of the
+  line, edges included, was silently dropped.
+
+### Added
+- A grammar-aware flowchart generator (node ids, shapes, edge operators and
+  labels, quoted labels, `<br/>`, a subgraph, `style`, `classDef`, `class` and
+  `linkStyle`) and a property that every generated diagram parses to exactly
+  the nodes, edges, labels, subgraph members and styles it declares, and
+  renders at widths 20 to 300. (#5)
+
 ## [0.1.23] - 2026-10-27
 
 ### Fixed
